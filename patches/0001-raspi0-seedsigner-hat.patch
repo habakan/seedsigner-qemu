@@ -1,0 +1,2060 @@
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 6f5b2ad..f33ab56 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -366,6 +366,7 @@ config RASPI
+     select SDHCI
+     select USB_DWC2
+     select BCM2835_SPI
++    select ST7789
+     select BCM2835_I2C
+ 
+ config STM32F100_SOC
+diff --git a/hw/arm/bcm2835_peripherals.c b/hw/arm/bcm2835_peripherals.c
+index 558c180..a9450f0 100644
+--- a/hw/arm/bcm2835_peripherals.c
++++ b/hw/arm/bcm2835_peripherals.c
+@@ -135,6 +135,13 @@ static void raspi_peripherals_base_init(Object *obj)
+     object_property_add_const_link(OBJECT(&s->property), "otp",
+                                    OBJECT(&s->otp));
+ 
++    /* VideoCore end of VCHIQ */
++    object_initialize_child(obj, "vchiq", &s->vchiq, TYPE_BCM2835_VCHIQ);
++    object_property_add_const_link(OBJECT(&s->vchiq), "dma-mr",
++                                   OBJECT(&s->gpu_bus_mr));
++    object_property_add_const_link(OBJECT(&s->property), "vchiq",
++                                   OBJECT(&s->vchiq));
++
+     /* Extended Mass Media Controller */
+     object_initialize_child(obj, "sdhci", &s->sdhci, TYPE_SYSBUS_SDHCI);
+ 
+@@ -351,6 +358,16 @@ void bcm_soc_peripherals_common_realize(DeviceState *dev, Error **errp)
+         qdev_get_gpio_in_named(DEVICE(&s->ic), BCM2835_IC_ARM_IRQ,
+                                INTERRUPT_ARM_MAILBOX));
+ 
++    /* The doorbells sit inside the mailbox block, at 0x40 */
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->vchiq), errp)) {
++        return;
++    }
++    memory_region_add_subregion_overlap(&s->peri_mr, ARMCTRL_0_SBM_OFFSET + 0x40,
++                sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->vchiq), 0), 1);
++    sysbus_connect_irq(SYS_BUS_DEVICE(&s->vchiq), 0,
++        qdev_get_gpio_in_named(DEVICE(&s->ic), BCM2835_IC_ARM_IRQ,
++                               INTERRUPT_ARM_DOORBELL_0));
++
+     /* Framebuffer */
+     vcram_size = object_property_get_uint(OBJECT(s), "vcram-size", &err);
+     if (err) {
+diff --git a/hw/arm/bcm2836.c b/hw/arm/bcm2836.c
+index f4ecea9..f28684c 100644
+--- a/hw/arm/bcm2836.c
++++ b/hw/arm/bcm2836.c
+@@ -92,6 +92,12 @@ static void bcm2835_realize(DeviceState *dev, Error **errp)
+         return;
+     }
+ 
++    /*
++     * The BCM2835's ARM1176 has 16KB 4-way L1 caches, which do not alias.
++     * QEMU's generic arm1176 reports aliasing, and Linux then refuses
++     * MAP_SHARED|MAP_FIXED mappings that real boards accept.
++     */
++    s_base->cpu[0].core.ctr = 0x1d152152;
+     if (!qdev_realize(DEVICE(&s_base->cpu[0].core), NULL, errp)) {
+         return;
+     }
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index 4233a80..aaad24a 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -30,6 +30,7 @@ arm_common_ss.add(when: 'CONFIG_RASPI', if_true: files(
+   'bcm2836.c',
+   'bcm2838.c',
+   'raspi.c',
++  'raspi_seedsigner.c',
+   'raspi4b.c'
+ ))
+ arm_common_ss.add(when: 'CONFIG_STM32F100_SOC', if_true: files('stm32f100_soc.c'))
+diff --git a/hw/arm/raspi.c b/hw/arm/raspi.c
+index 3f99e87..b7fd776 100644
+--- a/hw/arm/raspi.c
++++ b/hw/arm/raspi.c
+@@ -20,6 +20,7 @@
+ #include "hw/arm/bcm2836.h"
+ #include "hw/arm/bcm2838.h"
+ #include "hw/arm/raspi_platform.h"
++#include "hw/arm/raspi_seedsigner.h"
+ #include "hw/core/registerfields.h"
+ #include "qemu/error-report.h"
+ #include "hw/core/boards.h"
+@@ -42,6 +43,7 @@ struct RaspiMachineState {
+     RaspiBaseMachineState parent_obj;
+     /*< public >*/
+     BCM283XState soc;
++    bool seedsigner_hat;
+ };
+ 
+ /*
+@@ -313,6 +315,19 @@ void raspi_machine_init(MachineState *machine)
+     object_initialize_child(OBJECT(machine), "soc", soc,
+                             board_soc_type(mc->board_rev));
+     raspi_base_machine_init(machine, &soc->parent_obj);
++    if (s->seedsigner_hat) {
++        raspi_seedsigner_hat_init(&soc->peripherals);
++    }
++}
++
++static bool raspi_get_seedsigner_hat(Object *obj, Error **errp)
++{
++    return RASPI_MACHINE(obj)->seedsigner_hat;
++}
++
++static void raspi_set_seedsigner_hat(Object *obj, bool value, Error **errp)
++{
++    RASPI_MACHINE(obj)->seedsigner_hat = value;
+ }
+ 
+ void raspi_machine_class_common_init(MachineClass *mc,
+@@ -335,6 +350,11 @@ static void raspi_machine_class_init(MachineClass *mc,
+ {
+     raspi_machine_class_common_init(mc, board_rev);
+     mc->init = raspi_machine_init;
++    object_class_property_add_bool(OBJECT_CLASS(mc), "seedsigner-hat",
++                                   raspi_get_seedsigner_hat,
++                                   raspi_set_seedsigner_hat);
++    object_class_property_set_description(OBJECT_CLASS(mc), "seedsigner-hat",
++        "Attach SeedSigner's 1.3\" ST7789 LCD and button HAT");
+ };
+ 
+ static void raspi0_machine_class_init(ObjectClass *oc, const void *data)
+diff --git a/hw/arm/raspi_seedsigner.c b/hw/arm/raspi_seedsigner.c
+new file mode 100644
+index 0000000..d9cfcc6
+--- /dev/null
++++ b/hw/arm/raspi_seedsigner.c
+@@ -0,0 +1,122 @@
++/*
++ * The Waveshare 1.3" LCD HAT that SeedSigner uses: an ST7789 on SPI0 and eight
++ * buttons pulled up to 3V3. Pin numbers are BCM, from SeedSigner's drivers.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "hw/arm/raspi_seedsigner.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/ssi/ssi.h"
++#include "monitor/qdev.h"
++#include "ui/input.h"
++#include "standard-headers/linux/input-event-codes.h"
++
++#define PIN_SPI0_CE0 8
++#define PIN_LCD_DC 25
++#define PIN_LCD_RST 27
++
++static const struct {
++    unsigned int key;
++    int pin;
++} buttons[] = {
++    { KEY_UP, 6 },
++    { KEY_DOWN, 19 },
++    { KEY_LEFT, 5 },
++    { KEY_RIGHT, 26 },
++    { KEY_ENTER, 13 },
++    { KEY_1, 21 },
++    { KEY_2, 20 },
++    { KEY_3, 16 },
++};
++
++#define TYPE_SEEDSIGNER_BUTTONS "seedsigner-buttons"
++OBJECT_DECLARE_SIMPLE_TYPE(SeedSignerButtons, SEEDSIGNER_BUTTONS)
++
++struct SeedSignerButtons {
++    DeviceState parent_obj;
++    qemu_irq out[ARRAY_SIZE(buttons)];
++};
++
++static void buttons_event(DeviceState *dev, QemuConsole *src,
++                          QemuInputEvent *evt)
++{
++    SeedSignerButtons *s = SEEDSIGNER_BUTTONS(dev);
++    size_t i;
++
++    for (i = 0; i < ARRAY_SIZE(buttons); i++) {
++        if (buttons[i].key == evt->key.key) {
++            qemu_set_irq(s->out[i], !evt->key.down);
++        }
++    }
++}
++
++static const QemuInputHandler buttons_handler = {
++    .name  = "SeedSigner buttons",
++    .mask  = INPUT_EVENT_MASK_KEY,
++    .event = buttons_event,
++};
++
++static void buttons_realize(DeviceState *dev, Error **errp)
++{
++    QemuInputHandlerState *h = qemu_input_handler_register(dev,
++                                                           &buttons_handler);
++    qemu_input_handler_activate(h);
++}
++
++static void buttons_init(Object *obj)
++{
++    SeedSignerButtons *s = SEEDSIGNER_BUTTONS(obj);
++    qdev_init_gpio_out(DEVICE(obj), s->out, ARRAY_SIZE(buttons));
++}
++
++static void buttons_class_init(ObjectClass *klass, const void *data)
++{
++    DEVICE_CLASS(klass)->realize = buttons_realize;
++}
++
++static const TypeInfo buttons_info = {
++    .name          = TYPE_SEEDSIGNER_BUTTONS,
++    .parent        = TYPE_DEVICE,
++    .instance_size = sizeof(SeedSignerButtons),
++    .instance_init = buttons_init,
++    .class_init    = buttons_class_init,
++};
++
++static void buttons_register_types(void)
++{
++    type_register_static(&buttons_info);
++}
++
++type_init(buttons_register_types)
++
++void raspi_seedsigner_hat_init(BCM2835PeripheralState *ps)
++{
++    DeviceState *gpio = DEVICE(&ps->gpio);
++    SSIBus *spi = (SSIBus *)qdev_get_child_bus(DEVICE(&ps->parent_obj.spi[0]),
++                                                "spi");
++    DeviceState *lcd = qdev_new("st7789");
++    DeviceState *keys = qdev_new(TYPE_SEEDSIGNER_BUTTONS);
++    size_t i;
++
++    /* An id lets screendump and other monitor commands name the LCD */
++    qdev_set_id(lcd, g_strdup("lcd"), &error_fatal);
++    /* The HAT mounts the panel a quarter turn from its scan direction */
++    qdev_prop_set_uint32(lcd, "rotate", 90);
++    ssi_realize_and_unref(lcd, spi, &error_fatal);
++    qdev_connect_gpio_out(gpio, PIN_SPI0_CE0,
++                          qdev_get_gpio_in_named(lcd, SSI_GPIO_CS, 0));
++    qdev_connect_gpio_out(gpio, PIN_LCD_DC,
++                          qdev_get_gpio_in_named(lcd, "dc", 0));
++    qdev_connect_gpio_out(gpio, PIN_LCD_RST,
++                          qdev_get_gpio_in_named(lcd, "reset", 0));
++
++    qdev_realize_and_unref(keys, NULL, &error_fatal);
++    for (i = 0; i < ARRAY_SIZE(buttons); i++) {
++        qdev_connect_gpio_out(keys, i, qdev_get_gpio_in(gpio, buttons[i].pin));
++        qemu_set_irq(qdev_get_gpio_in(gpio, buttons[i].pin), 1);
++    }
++}
+diff --git a/hw/display/Kconfig b/hw/display/Kconfig
+index b3593fe..fd01c59 100644
+--- a/hw/display/Kconfig
++++ b/hw/display/Kconfig
+@@ -41,6 +41,10 @@ config SSD0303
+ config SSD0323
+     bool
+ 
++config ST7789
++    bool
++    select SSI
++
+ config VGA_PCI
+     bool
+     default y if PCI_DEVICES
+diff --git a/hw/display/meson.build b/hw/display/meson.build
+index ffecedb..87a17be 100644
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -16,6 +16,7 @@ system_ss.add(when: 'CONFIG_IMX6UL_LCDIF', if_true: files('imx6ul_lcdif.c'))
+ system_ss.add(when: 'CONFIG_SII9022', if_true: files('sii9022.c'))
+ system_ss.add(when: 'CONFIG_SSD0303', if_true: files('ssd0303.c'))
+ system_ss.add(when: 'CONFIG_SSD0323', if_true: files('ssd0323.c'))
++system_ss.add(when: 'CONFIG_ST7789', if_true: files('st7789.c'))
+ system_ss.add(when: 'CONFIG_XEN_BUS', if_true: files('xenfb.c'))
+ 
+ system_ss.add(when: 'CONFIG_VGA_PCI', if_true: files('vga-pci.c'))
+diff --git a/hw/display/st7789.c b/hw/display/st7789.c
+new file mode 100644
+index 0000000..18b4bc4
+--- /dev/null
++++ b/hw/display/st7789.c
+@@ -0,0 +1,293 @@
++/*
++ * Sitronix ST7789 SPI TFT controller, 240x320 frame memory, RGB565 only.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/ssi/ssi.h"
++#include "hw/core/qdev-properties.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "ui/console.h"
++#include "qom/object.h"
++
++#define GRAM_W 240
++#define GRAM_H 320
++
++#define MADCTL_MY 0x80
++#define MADCTL_MX 0x40
++#define MADCTL_MV 0x20
++
++#define TYPE_ST7789 "st7789"
++OBJECT_DECLARE_SIMPLE_TYPE(ST7789State, ST7789)
++
++struct ST7789State {
++    SSIPeripheral ssidev;
++    QemuConsole *con;
++
++    uint32_t width, height;
++    uint32_t rotate;
++    bool dc;
++    bool in_reset;
++    bool display_on;
++    bool inverted;
++    uint8_t madctl;
++    uint8_t cmd;
++    uint8_t args[4];
++    uint32_t nargs;
++    uint16_t xs, xe, ys, ye, x, y;
++    uint8_t hi;
++    bool have_hi;
++    bool redraw;
++    uint16_t gram[GRAM_W * GRAM_H];
++};
++
++static void st7789_soft_reset(ST7789State *s)
++{
++    s->display_on = false;
++    s->inverted = false;
++    s->madctl = 0;
++    s->cmd = 0;
++    s->nargs = 0;
++    s->xs = s->ys = s->x = s->y = 0;
++    s->xe = GRAM_W - 1;
++    s->ye = GRAM_H - 1;
++    s->have_hi = false;
++    s->redraw = true;
++}
++
++static void st7789_put_pixel(ST7789State *s, uint16_t px)
++{
++    bool mv = s->madctl & MADCTL_MV;
++    unsigned col = mv ? s->y : s->x;
++    unsigned row = mv ? s->x : s->y;
++
++    if (s->madctl & MADCTL_MX) {
++        col = GRAM_W - 1 - col;
++    }
++    if (s->madctl & MADCTL_MY) {
++        row = GRAM_H - 1 - row;
++    }
++    if (col < GRAM_W && row < GRAM_H) {
++        s->gram[row * GRAM_W + col] = px;
++        s->redraw = true;
++    }
++    if (++s->x > s->xe) {
++        s->x = s->xs;
++        if (++s->y > s->ye) {
++            s->y = s->ys;
++        }
++    }
++}
++
++static void st7789_command(ST7789State *s, uint8_t cmd)
++{
++    s->cmd = cmd;
++    s->nargs = 0;
++    s->have_hi = false;
++
++    switch (cmd) {
++    case 0x01: /* SWRESET */
++        st7789_soft_reset(s);
++        break;
++    case 0x20: /* INVOFF */
++    case 0x21: /* INVON */
++        s->inverted = cmd == 0x21;
++        s->redraw = true;
++        break;
++    case 0x28: /* DISPOFF */
++    case 0x29: /* DISPON */
++        s->display_on = cmd == 0x29;
++        s->redraw = true;
++        break;
++    case 0x2c: /* RAMWR */
++        s->x = s->xs;
++        s->y = s->ys;
++        break;
++    }
++}
++
++static void st7789_data(ST7789State *s, uint8_t val)
++{
++    switch (s->cmd) {
++    case 0x2a: /* CASET */
++    case 0x2b: /* RASET */
++        if (s->nargs < 4) {
++            s->args[s->nargs++] = val;
++        }
++        if (s->nargs == 4) {
++            uint16_t lo = s->args[0] << 8 | s->args[1];
++            uint16_t hi = s->args[2] << 8 | s->args[3];
++            if (s->cmd == 0x2a) {
++                s->xs = lo;
++                s->xe = hi;
++            } else {
++                s->ys = lo;
++                s->ye = hi;
++            }
++        }
++        break;
++    case 0x2c: /* RAMWR */
++    case 0x3c: /* RAMWRC */
++        if (!s->have_hi) {
++            s->hi = val;
++            s->have_hi = true;
++        } else {
++            st7789_put_pixel(s, s->hi << 8 | val);
++            s->have_hi = false;
++        }
++        break;
++    case 0x36: /* MADCTL */
++        s->madctl = val;
++        break;
++    }
++}
++
++static uint32_t st7789_transfer(SSIPeripheral *dev, uint32_t data)
++{
++    ST7789State *s = ST7789(dev);
++
++    if (!s->in_reset) {
++        if (s->dc) {
++            st7789_data(s, data);
++        } else {
++            st7789_command(s, data);
++        }
++    }
++    return 0;
++}
++
++/* The panels SeedSigner uses are IPS and show inverted colours until INVON */
++static uint32_t rgb565_to_rgb888(uint16_t p, bool invert)
++{
++    uint32_t r, g, b;
++
++    if (!invert) {
++        p = ~p;
++    }
++    r = (p >> 11) & 0x1f;
++    g = (p >> 5) & 0x3f;
++    b = p & 0x1f;
++    return (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2);
++}
++
++static bool st7789_update_display(void *opaque)
++{
++    ST7789State *s = opaque;
++    DisplaySurface *surface = qemu_console_surface(s->con);
++    uint32_t *dest;
++    unsigned x, y;
++
++    if (!s->redraw || surface_bits_per_pixel(surface) != 32) {
++        return true;
++    }
++    for (y = 0; y < s->height; y++) {
++        dest = (uint32_t *)(surface_data(surface) + y * surface_stride(surface));
++        for (x = 0; x < s->width; x++) {
++            unsigned col = x, row = y;
++
++            switch (s->rotate) {
++            case 90:
++                col = s->width - 1 - y;
++                row = x;
++                break;
++            case 180:
++                col = s->width - 1 - x;
++                row = s->height - 1 - y;
++                break;
++            case 270:
++                col = y;
++                row = s->height - 1 - x;
++                break;
++            }
++            dest[x] = s->display_on && !s->in_reset
++                ? rgb565_to_rgb888(s->gram[row * GRAM_W + col], s->inverted) : 0;
++        }
++    }
++    s->redraw = false;
++    qemu_console_update(s->con, 0, 0, s->width, s->height);
++    return true;
++}
++
++static void st7789_invalidate_display(void *opaque)
++{
++    ST7789State *s = opaque;
++    s->redraw = true;
++}
++
++static void st7789_set_dc(void *opaque, int n, int level)
++{
++    ST7789State *s = opaque;
++    s->dc = level;
++}
++
++static void st7789_set_reset(void *opaque, int n, int level)
++{
++    ST7789State *s = opaque;
++
++    s->in_reset = !level;
++    if (s->in_reset) {
++        st7789_soft_reset(s);
++    }
++}
++
++static const GraphicHwOps st7789_ops = {
++    .invalidate = st7789_invalidate_display,
++    .gfx_update = st7789_update_display,
++};
++
++static void st7789_realize(SSIPeripheral *d, Error **errp)
++{
++    DeviceState *dev = DEVICE(d);
++    ST7789State *s = ST7789(d);
++
++    if (s->rotate % 90 || s->rotate >= 360 ||
++        (s->rotate % 180 && s->width != s->height)) {
++        error_setg(errp, "st7789: rotate must be 0, 90, 180 or 270, "
++                   "and 90 or 270 needs a square panel");
++        return;
++    }
++    if (s->width > GRAM_W || s->height > GRAM_H) {
++        error_setg(errp, "st7789: panel larger than %dx%d", GRAM_W, GRAM_H);
++        return;
++    }
++    st7789_soft_reset(s);
++    s->con = qemu_graphic_console_create(dev, 0, &st7789_ops, s);
++    qemu_console_resize(s->con, s->width, s->height);
++    qdev_init_gpio_in_named(dev, st7789_set_dc, "dc", 1);
++    qdev_init_gpio_in_named(dev, st7789_set_reset, "reset", 1);
++}
++
++static const Property st7789_properties[] = {
++    DEFINE_PROP_UINT32("width", ST7789State, width, 240),
++    DEFINE_PROP_UINT32("height", ST7789State, height, 240),
++    /* How the panel is mounted, in degrees counterclockwise */
++    DEFINE_PROP_UINT32("rotate", ST7789State, rotate, 0),
++};
++
++static void st7789_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    SSIPeripheralClass *k = SSI_PERIPHERAL_CLASS(klass);
++
++    k->realize = st7789_realize;
++    k->transfer = st7789_transfer;
++    k->cs_polarity = SSI_CS_LOW;
++    device_class_set_props(dc, st7789_properties);
++    set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
++}
++
++static const TypeInfo st7789_info = {
++    .name          = TYPE_ST7789,
++    .parent        = TYPE_SSI_PERIPHERAL,
++    .instance_size = sizeof(ST7789State),
++    .class_init    = st7789_class_init,
++};
++
++static void st7789_register_types(void)
++{
++    type_register_static(&st7789_info);
++}
++
++type_init(st7789_register_types)
+diff --git a/hw/gpio/bcm2835_gpio.c b/hw/gpio/bcm2835_gpio.c
+index d7c44ea..f130f99 100644
+--- a/hw/gpio/bcm2835_gpio.c
++++ b/hw/gpio/bcm2835_gpio.c
+@@ -144,6 +144,30 @@ static void gpclr(BCM2835GpioState *s,
+     *lev &= ~val;
+ }
+ 
++/* Levels driven from outside, kept across reset like the wiring they model */
++static void bcm2835_gpio_set_input(void *opaque, int line, int level)
++{
++    BCM2835GpioState *s = BCM2835_GPIO(opaque);
++    uint32_t *in = line < 32 ? &s->in0 : &s->in1;
++    uint32_t bit = 1u << (line % 32);
++
++    *in = level ? (*in | bit) : (*in & ~bit);
++}
++
++static uint32_t gplev(BCM2835GpioState *s, uint8_t start, uint8_t count,
++                      uint32_t lev, uint32_t in)
++{
++    uint32_t outs = 0;
++    int i;
++
++    for (i = 0; i < count; i++) {
++        if (gpfsel_is_out(s, start + i)) {
++            outs |= 1u << i;
++        }
++    }
++    return (lev & outs) | (in & ~outs);
++}
++
+ static uint64_t bcm2835_gpio_read(void *opaque, hwaddr offset,
+         unsigned size)
+ {
+@@ -166,9 +190,9 @@ static uint64_t bcm2835_gpio_read(void *opaque, hwaddr offset,
+         /* Write Only */
+         return 0;
+     case GPLEV0:
+-        return s->lev0;
++        return gplev(s, 0, 32, s->lev0, s->in0);
+     case GPLEV1:
+-        return s->lev1;
++        return gplev(s, 32, 22, s->lev1, s->in1);
+     case GPEDS0:
+     case GPEDS1:
+     case GPREN0:
+@@ -305,6 +329,7 @@ static void bcm2835_gpio_init(Object *obj)
+             &bcm2835_gpio_ops, s, "bcm2835_gpio", 0x1000);
+     sysbus_init_mmio(sbd, &s->iomem);
+     qdev_init_gpio_out(dev, s->out, 54);
++    qdev_init_gpio_in(dev, bcm2835_gpio_set_input, 54);
+ }
+ 
+ static void bcm2835_gpio_realize(DeviceState *dev, Error **errp)
+diff --git a/hw/misc/bcm2835_mmal.c b/hw/misc/bcm2835_mmal.c
+new file mode 100644
+index 0000000..1203674
+--- /dev/null
++++ b/hw/misc/bcm2835_mmal.c
+@@ -0,0 +1,755 @@
++/*
++ * The MMAL service the GPU firmware offers over VCHIQ, enough for a camera:
++ * components and ports are bookkeeping, and raw frames for the ARM are cut
++ * from an image file. Layouts follow drivers/staging/vc04_services/vchiq-mmal
++ * and raspberrypi/userland interface/mmal/vc/mmal_vc_msgs.h.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/cutils.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qapi/error.h"
++#include "hw/misc/bcm2835_vchiq.h"
++
++#define FOURCC_BE(a, b, c, d) ((a) << 24 | (b) << 16 | (c) << 8 | (d))
++#define FOURCC_LE(a, b, c, d) ((a) | (b) << 8 | (c) << 16 | (d) << 24)
++
++#define MMAL_MAGIC FOURCC_LE('m', 'm', 'a', 'l')
++#define HDR 24
++
++enum {
++    MSG_GET_VERSION = 3, MSG_COMPONENT_CREATE, MSG_COMPONENT_DESTROY,
++    MSG_COMPONENT_ENABLE, MSG_COMPONENT_DISABLE, MSG_PORT_INFO_GET,
++    MSG_PORT_INFO_SET, MSG_PORT_ACTION, MSG_BUFFER_FROM_HOST,
++    MSG_BUFFER_TO_HOST, MSG_GET_STATS, MSG_PORT_PARAMETER_SET,
++    MSG_PORT_PARAMETER_GET,
++};
++
++enum { ACT_ENABLE = 1, ACT_DISABLE, ACT_FLUSH, ACT_CONNECT, ACT_DISCONNECT };
++enum { PORT_CONTROL = 1, PORT_INPUT, PORT_OUTPUT };
++enum { ST_OK = 0, ST_ENOSPC = 2, ST_EINVAL = 3 };
++
++#define PARAM_SUPPORTED_ENCODINGS 0x00001
++#define PARAM_CAMERA_NUM 0x10010
++#define PARAM_CAPTURE 0x10011
++#define PARAM_CAMERA_INFO 0x1001c
++
++#define ENC_OPAQUE FOURCC_LE('O', 'P', 'Q', 'V')
++#define ENC_I420 FOURCC_LE('I', '4', '2', '0')
++#define ENC_RGB24 FOURCC_LE('R', 'G', 'B', '3')
++#define ENC_BGR24 FOURCC_LE('B', 'G', 'R', '3')
++#define ENC_RGBA FOURCC_LE('R', 'G', 'B', 'A')
++#define ENC_BGRA FOURCC_LE('B', 'G', 'R', 'A')
++
++/* struct mmal_port (64 bytes), es format (32), video format (44), extradata */
++#define PORT_SZ 64
++#define FMT_SZ 32
++#define ES_SZ 44
++#define EXTRA_SZ 128
++#define FROM_HOST_SZ 268
++#define FLAG_FRAME_END (1 << 2)
++#define FLAG_KEYFRAME (1 << 3)
++
++#define MAX_COMPONENTS 16
++#define MAX_PORTS 6
++#define MAX_PARAMS 48
++#define MAX_BUFS 16
++#define MAX_PENDING 8
++
++typedef struct {
++    uint32_t id, size;
++    uint8_t value[96 * 4];
++} Param;
++
++typedef struct {
++    uint32_t type, index, index_all;
++    bool enabled;
++    int peer_comp, peer_port;
++    uint32_t buffer_num, buffer_size;
++    uint8_t fmt[FMT_SZ], es[ES_SZ];
++    Param params[MAX_PARAMS];
++    int nparams;
++    uint8_t bufs[MAX_BUFS][HDR + FROM_HOST_SZ];
++    int nbufs;
++} Port;
++
++typedef struct {
++    bool used;
++    char name[64];
++    int nports;
++    Port ports[MAX_PORTS];
++} Component;
++
++typedef struct {
++    uint8_t *data;
++    uint32_t len;
++} Pending;
++
++typedef struct MmalClient {
++    BCM2835VchiqService *srv;
++    Component comps[MAX_COMPONENTS];
++    Pending pending[MAX_PENDING];
++    int npending;
++    int64_t pts;
++} MmalClient;
++
++static MmalClient *clients[4];
++static QEMUTimer *frame_timer;
++/* Grey until an image is set, as a camera with its lens covered */
++static const uint8_t grey[3] = { 128, 128, 128 };
++static uint8_t *image;
++static uint32_t image_w = 1, image_h = 1;
++
++static uint32_t align_up(uint32_t v, uint32_t a)
++{
++    return (v + a - 1) & ~(a - 1);
++}
++
++static uint32_t frame_size(uint32_t enc, uint32_t w, uint32_t h)
++{
++    uint32_t aw = align_up(w, 32), ah = align_up(h, 16);
++
++    switch (enc) {
++    case ENC_OPAQUE:
++        return 128;
++    case ENC_RGB24:
++    case ENC_BGR24:
++        return aw * ah * 3;
++    case ENC_RGBA:
++    case ENC_BGRA:
++        return aw * ah * 4;
++    default:
++        return aw * ah * 3 / 2;
++    }
++}
++
++static uint32_t port_frame_size(Port *p)
++{
++    return frame_size(ldl_le_p(p->fmt + 4), ldl_le_p(p->es),
++                      ldl_le_p(p->es + 4));
++}
++
++static void set_video(Port *p, uint32_t enc, uint32_t w, uint32_t h)
++{
++    memset(p->fmt, 0, FMT_SZ);
++    memset(p->es, 0, ES_SZ);
++    stl_le_p(p->fmt, 3);              /* MMAL_ES_TYPE_VIDEO */
++    stl_le_p(p->fmt + 4, enc);
++    stl_le_p(p->es, w);
++    stl_le_p(p->es + 4, h);
++    stl_le_p(p->es + 16, w);          /* crop */
++    stl_le_p(p->es + 20, h);
++    stl_le_p(p->es + 24, 30);         /* frame rate */
++    stl_le_p(p->es + 28, 1);
++    stl_le_p(p->es + 32, 1);          /* pixel aspect ratio */
++    stl_le_p(p->es + 36, 1);
++}
++
++static const struct {
++    const char *name;
++    int nin, nout;
++} kinds[] = {
++    { "camera_info", 0, 0 },
++    { "ril.camera", 0, 3 },
++    { "ril.video_splitter", 1, 4 },
++    { "ril.isp", 1, 3 },
++    { "ril.resize", 1, 1 },
++    { "null_sink", 1, 0 },
++    { "ril.video_render", 1, 0 },
++};
++
++static bool is_camera(Component *c)
++{
++    return strstr(c->name, "ril.camera") != NULL;
++}
++
++static void reply(MmalClient *cl, const uint8_t *req, uint8_t *msg,
++                  uint32_t len)
++{
++    memcpy(msg, req, HDR);
++    stl_le_p(msg + 16, 0);
++    bcm2835_vchiq_send_data(cl->srv, msg, len);
++}
++
++static void reply_status(MmalClient *cl, const uint8_t *req, uint32_t status)
++{
++    uint8_t msg[HDR + 4];
++
++    stl_le_p(msg + HDR, status);
++    reply(cl, req, msg, sizeof(msg));
++}
++
++/* Userland checks handles as VCOS blockpool handles: (index + 1) << 3 */
++static Component *comp_by_handle(MmalClient *cl, uint32_t h)
++{
++    uint32_t i = (h >> 3) - 1;
++
++    return i < MAX_COMPONENTS && cl->comps[i].used ? &cl->comps[i] : NULL;
++}
++
++static Port *port_by_handle(Component *c, uint32_t h)
++{
++    return c && h < c->nports ? &c->ports[h] : NULL;
++}
++
++static Port *port_by_type(Component *c, uint32_t type, uint32_t index)
++{
++    int i;
++
++    for (i = 0; c && i < c->nports; i++) {
++        if (c->ports[i].type == type && c->ports[i].index == index) {
++            return &c->ports[i];
++        }
++    }
++    return NULL;
++}
++
++static void component_create(MmalClient *cl, const uint8_t *req)
++{
++    uint8_t msg[HDR + 20] = { 0 };
++    const char *name = (const char *)req + HDR + 4;
++    int nin = 1, nout = 1, i, j, slot = -1;
++    Component *c;
++
++    for (i = 0; i < MAX_COMPONENTS; i++) {
++        if (!cl->comps[i].used) {
++            slot = i;
++            break;
++        }
++    }
++    if (slot < 0) {
++        stl_le_p(msg + HDR, ST_ENOSPC);
++        reply(cl, req, msg, sizeof(msg));
++        return;
++    }
++    for (i = 0; i < ARRAY_SIZE(kinds); i++) {
++        if (strstr(name, kinds[i].name)) {
++            nin = kinds[i].nin;
++            nout = kinds[i].nout;
++        }
++    }
++    c = &cl->comps[slot];
++    memset(c, 0, sizeof(*c));
++    c->used = true;
++    pstrcpy(c->name, sizeof(c->name), name);
++    c->nports = 1 + nin + nout;
++    for (j = 0; j < c->nports; j++) {
++        Port *p = &c->ports[j];
++
++        p->type = j == 0 ? PORT_CONTROL : j <= nin ? PORT_INPUT : PORT_OUTPUT;
++        p->index = j == 0 ? 0 : j <= nin ? j - 1 : j - 1 - nin;
++        p->index_all = j;
++        p->peer_comp = -1;
++        set_video(p, ENC_I420, 640, 480);
++        p->buffer_num = 1;
++        p->buffer_size = port_frame_size(p);
++    }
++    stl_le_p(msg + HDR + 4, (slot + 1) << 3);
++    stl_le_p(msg + HDR + 8, nin);
++    stl_le_p(msg + HDR + 12, nout);
++    reply(cl, req, msg, sizeof(msg));
++}
++
++static void fill_port_info(Port *p, uint32_t comp, uint8_t *out)
++{
++    uint8_t *port = out + 24;
++
++    memset(out, 0, 24 + PORT_SZ + FMT_SZ + ES_SZ + EXTRA_SZ);
++    stl_le_p(out + 4, comp);
++    stl_le_p(out + 8, p->type);
++    stl_le_p(out + 12, p->index);
++    stl_le_p(out + 16, 1);
++    stl_le_p(out + 20, p->index_all);
++    stl_le_p(port + 8, p->type);
++    stw_le_p(port + 12, p->index);
++    stw_le_p(port + 14, p->index_all);
++    stl_le_p(port + 16, p->enabled);
++    stl_le_p(port + 24, 1);
++    stl_le_p(port + 28, port_frame_size(p));
++    stl_le_p(port + 32, 16);
++    stl_le_p(port + 36, 3);
++    stl_le_p(port + 40, port_frame_size(p));
++    stl_le_p(port + 44, p->buffer_num);
++    stl_le_p(port + 48, p->buffer_size);
++    memcpy(out + 24 + PORT_SZ, p->fmt, FMT_SZ);
++    memcpy(out + 24 + PORT_SZ + FMT_SZ, p->es, ES_SZ);
++}
++
++static void port_info(MmalClient *cl, const uint8_t *req, bool set)
++{
++    uint8_t msg[HDR + 24 + PORT_SZ + FMT_SZ + ES_SZ + EXTRA_SZ];
++    const uint8_t *a = req + HDR;
++    uint32_t h = ldl_le_p(a);
++    Port *p = port_by_type(comp_by_handle(cl, h), ldl_le_p(a + 4),
++                           ldl_le_p(a + 8));
++
++    if (!p) {
++        memset(msg, 0, sizeof(msg));
++        stl_le_p(msg + HDR, ST_EINVAL);
++        reply(cl, req, msg, sizeof(msg));
++        return;
++    }
++    if (set) {
++        const uint8_t *port = a + 12;
++        Component *c = comp_by_handle(cl, h);
++        int i;
++
++        /* A splitter hands its input format to every output, as the GPU does */
++        if (p->type == PORT_INPUT && strstr(c->name, "splitter")) {
++            for (i = 0; i < c->nports; i++) {
++                if (c->ports[i].type == PORT_OUTPUT) {
++                    memcpy(c->ports[i].fmt, a + 12 + PORT_SZ, FMT_SZ);
++                    memcpy(c->ports[i].es, a + 12 + PORT_SZ + FMT_SZ, ES_SZ);
++                }
++            }
++        }
++
++        memcpy(p->fmt, a + 12 + PORT_SZ, FMT_SZ);
++        memcpy(p->es, a + 12 + PORT_SZ + FMT_SZ, ES_SZ);
++        p->buffer_num = ldl_le_p(port + 44);
++        p->buffer_size = ldl_le_p(port + 48);
++    }
++    fill_port_info(p, h, msg + HDR);
++    reply(cl, req, msg, sizeof(msg));
++}
++
++static void return_buffer(MmalClient *cl, uint8_t *buf, const void *data,
++                          uint32_t len)
++{
++    uint8_t *bh = buf + HDR + 32;
++
++    stl_le_p(buf + 4, MSG_BUFFER_TO_HOST);
++    stl_le_p(buf + 16, 0);
++    stl_le_p(bh + 20, len);
++    stl_le_p(bh + 24, 0);
++    stl_le_p(bh + 28, len ? FLAG_FRAME_END | FLAG_KEYFRAME : 0);
++    stq_le_p(bh + 32, cl->pts);
++    stq_le_p(bh + 40, cl->pts);
++    stl_le_p(buf + HDR + 128, 0);       /* is_zero_copy */
++    stl_le_p(buf + HDR + 132, 0);       /* has_reference, unset by the host */
++    stl_le_p(buf + HDR + 136, 0);       /* payload_in_message */
++    if (len && cl->npending < MAX_PENDING) {
++        cl->pending[cl->npending].data = g_memdup2(data, len);
++        cl->pending[cl->npending].len = len;
++        cl->npending++;
++    }
++    bcm2835_vchiq_send_data(cl->srv, buf, HDR + FROM_HOST_SZ);
++}
++
++static void return_all(MmalClient *cl, Port *p)
++{
++    int i;
++
++    for (i = 0; i < p->nbufs; i++) {
++        return_buffer(cl, p->bufs[i], NULL, 0);
++    }
++    p->nbufs = 0;
++}
++
++static void port_action(MmalClient *cl, const uint8_t *req)
++{
++    const uint8_t *a = req + HDR;
++    Component *c = comp_by_handle(cl, ldl_le_p(a));
++    Port *p = port_by_handle(c, ldl_le_p(a + 4));
++    Component *pc;
++    Port *pp;
++
++    if (!p) {
++        reply_status(cl, req, ST_EINVAL);
++        return;
++    }
++    switch (ldl_le_p(a + 8)) {
++    case ACT_ENABLE:
++        p->enabled = true;
++        p->buffer_num = ldl_le_p(a + 12 + 44);
++        p->buffer_size = ldl_le_p(a + 12 + 48);
++        break;
++    case ACT_DISABLE:
++        p->enabled = false;
++        return_all(cl, p);
++        break;
++    case ACT_FLUSH:
++        return_all(cl, p);
++        break;
++    case ACT_CONNECT:
++        pc = comp_by_handle(cl, ldl_le_p(a + 12));
++        pp = port_by_handle(pc, ldl_le_p(a + 16));
++        if (pp) {
++            p->peer_comp = pc - cl->comps;
++            p->peer_port = pp - pc->ports;
++            pp->peer_comp = c - cl->comps;
++            pp->peer_port = p - c->ports;
++            p->enabled = pp->enabled = true;
++        }
++        break;
++    case ACT_DISCONNECT:
++        if (p->peer_comp >= 0) {
++            pc = &cl->comps[p->peer_comp];
++            pc->ports[p->peer_port].peer_comp = -1;
++            pc->ports[p->peer_port].enabled = false;
++        }
++        p->peer_comp = -1;
++        p->enabled = false;
++        break;
++    }
++    reply_status(cl, req, ST_OK);
++}
++
++static Param *find_param(Port *p, uint32_t id, bool create)
++{
++    int i;
++
++    for (i = 0; i < p->nparams; i++) {
++        if (p->params[i].id == id) {
++            return &p->params[i];
++        }
++    }
++    if (!create || p->nparams == MAX_PARAMS) {
++        return NULL;
++    }
++    p->params[p->nparams].id = id;
++    return &p->params[p->nparams++];
++}
++
++static void param_set(MmalClient *cl, const uint8_t *req, uint32_t len)
++{
++    const uint8_t *a = req + HDR;
++    Port *p = port_by_handle(comp_by_handle(cl, ldl_le_p(a)), ldl_le_p(a + 4));
++    uint32_t size = ldl_le_p(a + 12);
++    Param *pr;
++
++    if (!p || size < 8 || size - 8 > sizeof(pr->value) ||
++        8 + size > len - HDR) {
++        reply_status(cl, req, ST_EINVAL);
++        return;
++    }
++    pr = find_param(p, ldl_le_p(a + 8), true);
++    if (pr) {
++        pr->size = size;
++        memcpy(pr->value, a + 16, size - 8);
++    }
++    reply_status(cl, req, ST_OK);
++}
++
++static void camera_info(uint8_t *v)
++{
++    stl_le_p(v, 1);                   /* num_cameras */
++    stl_le_p(v + 8, 0);               /* port_id */
++    stl_le_p(v + 12, 2592);
++    stl_le_p(v + 16, 1944);
++    stl_le_p(v + 20, 1);
++    pstrcpy((char *)v + 24, 16, "ov5647");
++}
++
++static void param_get(MmalClient *cl, const uint8_t *req)
++{
++    uint8_t msg[HDR + 12 + 96 * 4] = { 0 };
++    const uint8_t *a = req + HDR;
++    Port *p = port_by_handle(comp_by_handle(cl, ldl_le_p(a)), ldl_le_p(a + 4));
++    uint32_t id = ldl_le_p(a + 8), size = ldl_le_p(a + 12);
++    uint8_t *v = msg + HDR + 12;
++    Param *pr;
++
++    size = MIN(MAX(size, 8), 8 + 96 * 4);
++    if (!p) {
++        stl_le_p(msg + HDR, ST_EINVAL);
++    } else if (id == PARAM_CAMERA_INFO) {
++        camera_info(v);
++    } else if (id == PARAM_CAMERA_NUM) {
++        stl_le_p(v, 0);
++    } else if (id == PARAM_SUPPORTED_ENCODINGS) {
++        const uint32_t encs[] = { ENC_I420, ENC_RGB24, ENC_BGR24, ENC_RGBA,
++                                  ENC_BGRA, ENC_OPAQUE };
++        memcpy(v, encs, MIN(sizeof(encs), size - 8));
++        size = 8 + MIN(sizeof(encs), size - 8);
++    } else if ((pr = find_param(p, id, false))) {
++        size = pr->size;
++        memcpy(v, pr->value, size - 8);
++    }
++    stl_le_p(msg + HDR + 4, id);
++    stl_le_p(msg + HDR + 8, size);
++    reply(cl, req, msg, HDR + 12 + size - 8);
++}
++
++static void buffer_from_host(MmalClient *cl, const uint8_t *req)
++{
++    const uint8_t *drv = req + HDR;
++    Port *p = port_by_handle(comp_by_handle(cl, ldl_le_p(drv + 4)),
++                             ldl_le_p(drv + 8));
++    uint8_t buf[HDR + FROM_HOST_SZ];
++
++    memcpy(buf, req, sizeof(buf));
++    if (!p || p->type != PORT_OUTPUT || p->nbufs == MAX_BUFS) {
++        /* Consumed: input data is dropped, a full queue hands it back */
++        return_buffer(cl, buf, NULL, 0);
++        return;
++    }
++    memcpy(p->bufs[p->nbufs++], buf, sizeof(buf));
++}
++
++static void mmal_data(BCM2835VchiqService *srv, const uint8_t *data,
++                      uint32_t len)
++{
++    MmalClient *cl = srv->opaque;
++    uint8_t msg[HDR + 16];
++    /* Zero-extended, so a short request reads as zeros, never past the end */
++    uint8_t req[HDR + 512] = { 0 };
++    size_t i;
++
++    memcpy(req, data, MIN(len, sizeof(req)));
++
++    if (!cl) {
++        cl = srv->opaque = g_new0(MmalClient, 1);
++        cl->srv = srv;
++        for (i = 0; i < ARRAY_SIZE(clients); i++) {
++            if (!clients[i]) {
++                clients[i] = cl;
++                break;
++            }
++        }
++    }
++    if (len < HDR || ldl_le_p(req) != MMAL_MAGIC) {
++        return;
++    }
++    switch (ldl_le_p(req + 4)) {
++    case MSG_GET_VERSION:
++        memset(msg, 0, sizeof(msg));
++        stl_le_p(msg + HDR + 4, 16);
++        stl_le_p(msg + HDR + 8, 1);
++        stl_le_p(msg + HDR + 12, 10);
++        reply(cl, req, msg, sizeof(msg));
++        break;
++    case MSG_COMPONENT_CREATE:
++        component_create(cl, req);
++        break;
++    case MSG_COMPONENT_DESTROY: {
++        Component *c = comp_by_handle(cl, ldl_le_p(req + HDR));
++        if (c) {
++            c->used = false;
++        }
++        reply_status(cl, req, ST_OK);
++        break;
++    }
++    case MSG_PORT_INFO_GET:
++        port_info(cl, req, false);
++        break;
++    case MSG_PORT_INFO_SET:
++        port_info(cl, req, true);
++        break;
++    case MSG_PORT_ACTION:
++        port_action(cl, req);
++        break;
++    case MSG_BUFFER_FROM_HOST:
++        buffer_from_host(cl, req);
++        break;
++    case MSG_PORT_PARAMETER_SET:
++        param_set(cl, req, len);
++        break;
++    case MSG_PORT_PARAMETER_GET:
++        param_get(cl, req);
++        break;
++    default:
++        qemu_log_mask(LOG_UNIMP, "bcm2835_mmal: message %u answered OK\n",
++                      ldl_le_p(req + 4));
++        reply_status(cl, req, ST_OK);
++    }
++}
++
++static void mmal_bulk_rx(BCM2835VchiqService *srv, uint32_t len,
++                         uint8_t *buf, uint32_t *actual)
++{
++    MmalClient *cl = srv->opaque;
++
++    *actual = 0;
++    if (!cl || !cl->npending) {
++        return;
++    }
++    memcpy(buf, cl->pending[0].data, MIN(len, cl->pending[0].len));
++    *actual = len;
++    g_free(cl->pending[0].data);
++    cl->npending--;
++    memmove(cl->pending, cl->pending + 1, cl->npending * sizeof(Pending));
++}
++
++/* Nearest-neighbour from the source image into the port's raw format */
++static uint8_t *render(uint32_t enc, uint32_t w, uint32_t h, uint32_t *len)
++{
++    uint32_t aw = align_up(w, 32), ah = align_up(h, 16);
++    uint32_t bpp = enc == ENC_RGBA || enc == ENC_BGRA ? 4 : 3;
++    bool bgr = enc == ENC_BGR24 || enc == ENC_BGRA;
++    const uint8_t *src = image ? image : grey;
++    uint8_t *out;
++    uint32_t x, y;
++
++    *len = frame_size(enc, w, h);
++    out = g_malloc0(*len);
++    for (y = 0; y < h; y++) {
++        for (x = 0; x < w; x++) {
++            const uint8_t *s = src + 3 * ((y * image_h / h) * image_w +
++                                          x * image_w / w);
++            uint8_t r = s[0], g = s[1], b = s[2];
++
++            if (enc == ENC_I420) {
++                out[y * aw + x] = (77 * r + 150 * g + 29 * b) >> 8;
++                if (!(x & 1) && !(y & 1)) {
++                    uint32_t ci = (y / 2) * (aw / 2) + x / 2;
++                    out[aw * ah + ci] =
++                        128 + ((-43 * r - 85 * g + 128 * b) >> 8);
++                    out[aw * ah * 5 / 4 + ci] =
++                        128 + ((128 * r - 107 * g - 21 * b) >> 8);
++                }
++            } else {
++                uint8_t *d = out + (y * aw + x) * bpp;
++                d[0] = bgr ? b : r;
++                d[1] = g;
++                d[2] = bgr ? r : b;
++                if (bpp == 4) {
++                    d[3] = 0xff;
++                }
++            }
++        }
++    }
++    return out;
++}
++
++static bool capturing(MmalClient *cl)
++{
++    int i;
++
++    for (i = 0; i < MAX_COMPONENTS; i++) {
++        Component *c = &cl->comps[i];
++        if (c->used && is_camera(c)) {
++            /* ports[2] is output 1, the video port picamera captures from */
++            Param *pr = find_param(&c->ports[2], PARAM_CAPTURE, false);
++            if (pr && ldl_le_p(pr->value)) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
++static void frame_tick(void *opaque)
++{
++    size_t k;
++    int i, j;
++
++    timer_mod(frame_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 100);
++    for (k = 0; k < ARRAY_SIZE(clients); k++) {
++        MmalClient *cl = clients[k];
++
++        if (!cl || !capturing(cl)) {
++            continue;
++        }
++        cl->pts += 100000;
++        for (i = 0; i < MAX_COMPONENTS; i++) {
++            Component *c = &cl->comps[i];
++
++            for (j = 0; c->used && j < c->nports; j++) {
++                Port *p = &c->ports[j];
++                uint32_t enc = ldl_le_p(p->fmt + 4), len;
++                g_autofree uint8_t *frame = NULL;
++
++                if (p->type != PORT_OUTPUT || !p->enabled || !p->nbufs ||
++                    p->peer_comp >= 0 || enc == ENC_OPAQUE ||
++                    (is_camera(c) && p->index != 1)) {
++                    continue;
++                }
++                frame = render(enc, ldl_le_p(p->es + 16),
++                               ldl_le_p(p->es + 20), &len);
++                return_buffer(cl, p->bufs[0], frame, len);
++                p->nbufs--;
++                memmove(p->bufs[0], p->bufs[1], p->nbufs * sizeof(p->bufs[0]));
++            }
++        }
++    }
++}
++
++/* Binary PPM (P6, maxval 255) */
++bool bcm2835_mmal_load_image(const char *path, Error **errp)
++{
++    g_autofree char *buf = NULL;
++    gsize size;
++    unsigned w, h, maxval;
++    int n = 0;
++
++    if (!g_file_get_contents(path, &buf, &size, NULL) ||
++        sscanf(buf, "P6 %u %u %u%n", &w, &h, &maxval, &n) != 3 ||
++        maxval != 255 || !w || !h || size < n + 1 + (gsize)w * h * 3) {
++        error_setg(errp, "%s: not a binary PPM", path);
++        return false;
++    }
++    g_free(image);
++    image = g_memdup2(buf + n + 1, w * h * 3);
++    image_w = w;
++    image_h = h;
++    return true;
++}
++
++static void mmal_close(BCM2835VchiqService *srv)
++{
++    MmalClient *cl = srv->opaque;
++    size_t i;
++
++    if (!cl) {
++        return;
++    }
++    for (i = 0; i < ARRAY_SIZE(clients); i++) {
++        if (clients[i] == cl) {
++            clients[i] = NULL;
++        }
++    }
++    while (cl->npending) {
++        g_free(cl->pending[--cl->npending].data);
++    }
++    g_free(cl);
++    srv->opaque = NULL;
++}
++
++static const BCM2835VchiqServiceOps mmal_ops = {
++    .fourcc = FOURCC_BE('m', 'm', 'a', 'l'),
++    .data = mmal_data,
++    .bulk_rx = mmal_bulk_rx,
++    .close = mmal_close,
++};
++
++void bcm2835_mmal_start(void)
++{
++    if (!frame_timer) {
++        frame_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, frame_tick, NULL);
++        timer_mod(frame_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 100);
++    }
++}
++
++/* vc-sm-cma, which userland MMAL needs up. Without zero copy any answer will
++ * do: vc_sm_result_t, or vc_sm_import_result with a fresh handle */
++static void smem_data(BCM2835VchiqService *srv, const uint8_t *msg,
++                      uint32_t len)
++{
++    static uint32_t handle;
++    uint32_t r[2];
++
++    if (len < 8) {
++        return;
++    }
++    r[0] = ldl_le_p(msg + 4);
++    r[1] = ++handle;
++    bcm2835_vchiq_send_data(srv, r, sizeof(r));
++}
++
++static const BCM2835VchiqServiceOps smem_ops = {
++    .fourcc = FOURCC_BE('S', 'M', 'E', 'M'),
++    .data = smem_data,
++};
++
++static void mmal_register(void)
++{
++    bcm2835_vchiq_register_service(&mmal_ops);
++    bcm2835_vchiq_register_service(&smem_ops);
++}
++
++type_init(mmal_register)
+diff --git a/hw/misc/bcm2835_property.c b/hw/misc/bcm2835_property.c
+index 216a746..915b3b3 100644
+--- a/hw/misc/bcm2835_property.c
++++ b/hw/misc/bcm2835_property.c
+@@ -320,6 +320,8 @@ static void bcm2835_property_mbox_push(BCM2835PropertyState *s, uint32_t value)
+             break;
+ 
+         case RPI_FWREQ_VCHIQ_INIT:
++            bcm2835_vchiq_init_channel(s->vchiq, ldl_le_phys(&s->dma_as,
++                value + offsetof(rpi_firmware_prop_request_t, payload)));
+             stl_le_phys(&s->dma_as,
+                         value + offsetof(rpi_firmware_prop_request_t, payload),
+                         0);
+@@ -545,6 +547,9 @@ static void bcm2835_property_realize(DeviceState *dev, Error **errp)
+     obj = object_property_get_link(OBJECT(dev), "otp", &error_abort);
+     s->otp = BCM2835_OTP(obj);
+ 
++    obj = object_property_get_link(OBJECT(dev), "vchiq", &error_abort);
++    s->vchiq = BCM2835_VCHIQ(obj);
++
+     /* TODO: connect to MAC address of USB NIC device, once we emulate it */
+     qemu_macaddr_default_if_unset(&s->macaddr);
+ 
+diff --git a/hw/misc/bcm2835_vchiq.c b/hw/misc/bcm2835_vchiq.c
+new file mode 100644
+index 0000000..7a9fbaa
+--- /dev/null
++++ b/hw/misc/bcm2835_vchiq.c
+@@ -0,0 +1,479 @@
++/*
++ * The VideoCore side of VCHIQ. The ARM kernel (drivers/staging/vc04_services)
++ * is the slave: it lays out the slots, and this plays the master the GPU
++ * firmware would be, answering CONNECT and OPEN and moving bulk data.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/log.h"
++#include "qemu/main-loop.h"
++#include "qemu/module.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/misc/bcm2835_vchiq.h"
++#include "migration/vmstate.h"
++
++#define SLOT_SIZE 4096
++#define SLOT_QUEUE_MASK 63
++#define HDR 8
++#define CACHE_LINE 32
++
++#define BELL0 0x00
++#define BELL2 0x08
++#define ARM_DS_ACTIVE (1 << 2)
++
++/* struct vchiq_shared_state, 32-bit ARM layout */
++#define SH_INITIALISED 0
++#define SH_SLOT_FIRST 4
++#define SH_SLOT_LAST 8
++#define SH_SLOT_SYNC 12
++#define SH_TRIGGER 16
++#define SH_TX_POS 28
++#define SH_RECYCLE 32
++#define SH_SLOT_QUEUE_RECYCLE 44
++#define SH_SYNC_TRIGGER 48
++#define SH_SYNC_RELEASE 60
++#define SH_SLOT_QUEUE 72
++#define EV_ARMED 0
++#define EV_FIRED 4
++
++enum {
++    MSG_PADDING, MSG_CONNECT, MSG_OPEN, MSG_OPENACK, MSG_CLOSE, MSG_DATA,
++    MSG_BULK_RX, MSG_BULK_TX, MSG_BULK_RX_DONE, MSG_BULK_TX_DONE,
++    MSG_PAUSE, MSG_RESUME, MSG_REMOTE_USE, MSG_REMOTE_RELEASE,
++    MSG_REMOTE_USE_ACTIVE,
++};
++
++#define MAKE_MSG(type, src, dst) (((type) << 24) | ((src) << 12) | (dst))
++#define MSG_TYPE(id) ((uint32_t)(id) >> 24)
++#define MSG_SRC(id) (((id) >> 12) & 0xfff)
++#define MSG_DST(id) ((id) & 0xfff)
++
++#define PAGELIST_READ_WITH_FRAGMENTS 2
++
++static const BCM2835VchiqServiceOps *services[4];
++
++void bcm2835_vchiq_register_service(const BCM2835VchiqServiceOps *ops)
++{
++    size_t i;
++
++    for (i = 0; i < ARRAY_SIZE(services); i++) {
++        if (!services[i]) {
++            services[i] = ops;
++            return;
++        }
++    }
++    g_assert_not_reached();
++}
++
++static uint32_t ld(BCM2835VchiqState *s, uint32_t off)
++{
++    return address_space_ldl_le(&s->dma_as, s->base + off,
++                                MEMTXATTRS_UNSPECIFIED, NULL);
++}
++
++static void st(BCM2835VchiqState *s, uint32_t off, uint32_t val)
++{
++    address_space_stl_le(&s->dma_as, s->base + off, val,
++                         MEMTXATTRS_UNSPECIFIED, NULL);
++}
++
++static void rd(BCM2835VchiqState *s, uint32_t off, void *buf, uint32_t len)
++{
++    address_space_read(&s->dma_as, s->base + off, MEMTXATTRS_UNSPECIFIED,
++                       buf, len);
++}
++
++static void wr(BCM2835VchiqState *s, uint32_t off, const void *buf,
++               uint32_t len)
++{
++    address_space_write(&s->dma_as, s->base + off, MEMTXATTRS_UNSPECIFIED,
++                        buf, len);
++}
++
++static uint32_t stride(uint32_t size)
++{
++    return (size + HDR + 7) & ~7u;
++}
++
++static void ring_arm(BCM2835VchiqState *s, uint32_t event)
++{
++    st(s, s->slave + event + EV_FIRED, 1);
++    if (ld(s, s->slave + event + EV_ARMED)) {
++        s->bell0 = true;
++        qemu_irq_raise(s->irq);
++    }
++}
++
++static void send_msg(BCM2835VchiqState *s, uint32_t msgid,
++                     const void *data, uint32_t len)
++{
++    uint32_t pos = ld(s, s->master + SH_TX_POS);
++    uint32_t slot, off;
++
++    if ((pos & (SLOT_SIZE - 1)) + stride(len) > SLOT_SIZE) {
++        uint32_t room = SLOT_SIZE - (pos & (SLOT_SIZE - 1));
++
++        slot = ld(s, s->master + SH_SLOT_QUEUE +
++                  4 * ((pos / SLOT_SIZE) & SLOT_QUEUE_MASK));
++        off = slot * SLOT_SIZE + (pos & (SLOT_SIZE - 1));
++        st(s, off, MAKE_MSG(MSG_PADDING, 0, 0));
++        st(s, off + 4, room - HDR);
++        pos += room;
++    }
++    if (pos / SLOT_SIZE >= ld(s, s->master + SH_SLOT_QUEUE_RECYCLE)) {
++        qemu_log_mask(LOG_UNIMP, "bcm2835_vchiq: no free slot, dropped %x\n",
++                      msgid);
++        return;
++    }
++    slot = ld(s, s->master + SH_SLOT_QUEUE +
++              4 * ((pos / SLOT_SIZE) & SLOT_QUEUE_MASK));
++    off = slot * SLOT_SIZE + (pos & (SLOT_SIZE - 1));
++    st(s, off, msgid);
++    st(s, off + 4, len);
++    wr(s, off + HDR, data, len);
++    st(s, s->master + SH_TX_POS, pos + stride(len));
++    ring_arm(s, SH_TRIGGER);
++}
++
++void bcm2835_vchiq_send_data(BCM2835VchiqService *srv,
++                             const void *data, uint32_t len)
++{
++    send_msg(srv->s, MAKE_MSG(MSG_DATA, srv->localport, srv->remoteport),
++             data, len);
++}
++
++/* Walk a struct pagelist, calling fn on each run of contiguous bus memory */
++static uint32_t pagelist_walk(BCM2835VchiqState *s, uint32_t pl,
++                              uint8_t *buf, uint32_t len, bool to_arm)
++{
++    uint32_t length = address_space_ldl_le(&s->dma_as, pl,
++                                           MEMTXATTRS_UNSPECIFIED, NULL);
++    uint32_t tw = address_space_ldl_le(&s->dma_as, pl + 4,
++                                       MEMTXATTRS_UNSPECIFIED, NULL);
++    uint32_t type = tw & 0xffff, offset = tw >> 16;
++    uint32_t done = 0, k;
++
++    len = MIN(len, length);
++    for (k = 0; done < len; k++) {
++        uint32_t a = address_space_ldl_le(&s->dma_as, pl + 8 + 4 * k,
++                                          MEMTXATTRS_UNSPECIFIED, NULL);
++        uint32_t run = ((a & 0xfff) + 1) * SLOT_SIZE - offset;
++        uint32_t n = MIN(run, len - done);
++
++        address_space_rw(&s->dma_as, (a & ~0xfffu) + offset,
++                         MEMTXATTRS_UNSPECIFIED, buf + done, n, to_arm);
++        done += n;
++        offset = 0;
++    }
++
++    if (to_arm && type >= PAGELIST_READ_WITH_FRAGMENTS) {
++        /* The ARM copies partial cache lines back from the fragment pair */
++        uint32_t frag = s->frag_base +
++            (type - PAGELIST_READ_WITH_FRAGMENTS) * 2 * CACHE_LINE;
++        uint32_t off0 = tw >> 16;
++        uint32_t head = (CACHE_LINE - off0) & (CACHE_LINE - 1);
++        uint32_t tail = (off0 + done) & (CACHE_LINE - 1);
++
++        head = MIN(head, done);
++        address_space_write(&s->dma_as, frag, MEMTXATTRS_UNSPECIFIED,
++                            buf, head);
++        if (head < done && tail) {
++            address_space_write(&s->dma_as, frag + CACHE_LINE,
++                                MEMTXATTRS_UNSPECIFIED,
++                                buf + done - tail, tail);
++        }
++    }
++    return done;
++}
++
++static void handle_open(BCM2835VchiqState *s, uint32_t msgid,
++                        const uint8_t *data, uint32_t size)
++{
++    uint32_t fourcc = ldl_le_p(data);
++    uint32_t src = MSG_SRC(msgid);
++    size_t i, port;
++
++    for (i = 0; i < ARRAY_SIZE(services) && services[i]; i++) {
++        if (services[i]->fourcc != fourcc) {
++            continue;
++        }
++        for (port = 1; port < VCHIQ_MAX_PORTS; port++) {
++            BCM2835VchiqService *srv = &s->ports[port];
++            if (!srv->ops) {
++                uint16_t version = 8;
++
++                srv->s = s;
++                srv->ops = services[i];
++                srv->localport = port;
++                srv->remoteport = src;
++                send_msg(s, MAKE_MSG(MSG_OPENACK, port, src), &version, 2);
++                return;
++            }
++        }
++    }
++    qemu_log_mask(LOG_UNIMP, "bcm2835_vchiq: no service %.4s\n",
++                  (const char *)data);
++    send_msg(s, MAKE_MSG(MSG_CLOSE, 0, src), NULL, 0);
++}
++
++static void handle_bulk(BCM2835VchiqState *s, BCM2835VchiqService *srv,
++                        uint32_t type, const uint8_t *data)
++{
++    uint32_t pl = ldl_le_p(data), len = ldl_le_p(data + 4);
++    g_autofree uint8_t *buf = g_malloc0(len);
++    uint32_t actual = 0;
++
++    if (type == MSG_BULK_RX) {
++        if (srv->ops->bulk_rx) {
++            srv->ops->bulk_rx(srv, len, buf, &actual);
++        }
++        actual = pagelist_walk(s, pl, buf, actual, true);
++        send_msg(s, MAKE_MSG(MSG_BULK_RX_DONE, srv->localport,
++                             srv->remoteport), &actual, 4);
++    } else {
++        actual = pagelist_walk(s, pl, buf, len, false);
++        if (srv->ops->bulk_tx) {
++            srv->ops->bulk_tx(srv, buf, actual);
++        }
++        send_msg(s, MAKE_MSG(MSG_BULK_TX_DONE, srv->localport,
++                             srv->remoteport), &actual, 4);
++    }
++}
++
++static void handle_msg(BCM2835VchiqState *s, uint32_t msgid,
++                       const uint8_t *data, uint32_t size)
++{
++    uint32_t dst = MSG_DST(msgid);
++    BCM2835VchiqService *srv = dst < VCHIQ_MAX_PORTS ? &s->ports[dst] : NULL;
++
++    switch (MSG_TYPE(msgid)) {
++    case MSG_PADDING:
++        break;
++    case MSG_CONNECT:
++        send_msg(s, MAKE_MSG(MSG_CONNECT, 0, 0), NULL, 0);
++        break;
++    case MSG_OPEN:
++        if (size >= 12) {
++            handle_open(s, msgid, data, size);
++        }
++        break;
++    case MSG_CLOSE:
++        if (srv && srv->ops) {
++            send_msg(s, MAKE_MSG(MSG_CLOSE, dst, srv->remoteport), NULL, 0);
++            if (srv->ops->close) {
++                srv->ops->close(srv);
++            }
++            memset(srv, 0, sizeof(*srv));
++        }
++        break;
++    case MSG_DATA:
++        if (srv && srv->ops) {
++            srv->ops->data(srv, data, size);
++        }
++        break;
++    case MSG_BULK_RX:
++    case MSG_BULK_TX:
++        if (srv && srv->ops && size >= 8) {
++            handle_bulk(s, srv, MSG_TYPE(msgid), data);
++        }
++        break;
++    case MSG_REMOTE_USE:
++        send_msg(s, MAKE_MSG(MSG_REMOTE_USE_ACTIVE, 0, 0), NULL, 0);
++        break;
++    default:
++        qemu_log_mask(LOG_UNIMP, "bcm2835_vchiq: message %x ignored\n", msgid);
++    }
++}
++
++static void release_slot(BCM2835VchiqState *s, uint32_t slot)
++{
++    uint32_t r = ld(s, s->slave + SH_SLOT_QUEUE_RECYCLE);
++
++    st(s, s->slave + SH_SLOT_QUEUE + 4 * (r & SLOT_QUEUE_MASK), slot);
++    st(s, s->slave + SH_SLOT_QUEUE_RECYCLE, r + 1);
++    ring_arm(s, SH_RECYCLE);
++}
++
++static void vchiq_poll(void *opaque)
++{
++    BCM2835VchiqState *s = opaque;
++    uint32_t tx_pos;
++
++    if (!s->base) {
++        return;
++    }
++    st(s, s->master + SH_TRIGGER + EV_FIRED, 0);
++    st(s, s->master + SH_RECYCLE + EV_FIRED, 0);
++
++    tx_pos = ld(s, s->slave + SH_TX_POS);
++    while (s->rx_pos != tx_pos) {
++        uint32_t slot = ld(s, s->slave + SH_SLOT_QUEUE +
++                           4 * ((s->rx_pos / SLOT_SIZE) & SLOT_QUEUE_MASK));
++        uint32_t off = slot * SLOT_SIZE + (s->rx_pos & (SLOT_SIZE - 1));
++        uint32_t msgid = ld(s, off), size = ld(s, off + 4);
++        g_autofree uint8_t *data = NULL;
++
++        if (stride(size) > SLOT_SIZE - (s->rx_pos & (SLOT_SIZE - 1))) {
++            qemu_log_mask(LOG_GUEST_ERROR, "bcm2835_vchiq: bad header %x/%x\n",
++                          msgid, size);
++            s->base = 0;
++            return;
++        }
++        data = g_malloc(size + 1);
++        rd(s, off + HDR, data, size);
++        s->rx_pos += stride(size);
++        handle_msg(s, msgid, data, size);
++        if (!(s->rx_pos & (SLOT_SIZE - 1))) {
++            release_slot(s, slot);
++        }
++        tx_pos = ld(s, s->slave + SH_TX_POS);
++    }
++}
++
++static void close_all(BCM2835VchiqState *s)
++{
++    int i;
++
++    for (i = 0; i < VCHIQ_MAX_PORTS; i++) {
++        if (s->ports[i].ops && s->ports[i].ops->close) {
++            s->ports[i].ops->close(&s->ports[i]);
++        }
++    }
++    memset(s->ports, 0, sizeof(s->ports));
++}
++
++void bcm2835_vchiq_init_channel(BCM2835VchiqState *s, uint32_t base)
++{
++    uint32_t zero_size, shared, first, last, i;
++
++    close_all(s);
++
++    s->base = base;
++    zero_size = ld(s, 8);
++    shared = (zero_size - 32 - 128 * 4) / 2;
++    s->master = 32;
++    s->slave = 32 + shared;
++    s->rx_pos = 0;
++    s->frag_base = ld(s, 24);
++
++    first = ld(s, s->master + SH_SLOT_FIRST);
++    last = ld(s, s->master + SH_SLOT_LAST);
++    for (i = 0; i <= last - first; i++) {
++        st(s, s->master + SH_SLOT_QUEUE + 4 * i, first + i);
++    }
++    st(s, s->master + SH_SLOT_QUEUE_RECYCLE, last - first + 1);
++    st(s, s->master + SH_TX_POS, 0);
++    st(s, ld(s, s->master + SH_SLOT_SYNC) * SLOT_SIZE,
++       MAKE_MSG(MSG_PADDING, 0, 0));
++    /* Ask the ARM to ring BELL2 whenever it signals these */
++    st(s, s->master + SH_TRIGGER + EV_ARMED, 1);
++    st(s, s->master + SH_RECYCLE + EV_ARMED, 1);
++    st(s, s->master + SH_INITIALISED, 1);
++}
++
++static uint64_t vchiq_read(void *opaque, hwaddr offset, unsigned size)
++{
++    BCM2835VchiqState *s = opaque;
++    uint32_t val = 0;
++
++    if (offset == BELL0) {
++        val = s->bell0 ? ARM_DS_ACTIVE : 0;
++        s->bell0 = false;
++        qemu_irq_lower(s->irq);
++    }
++    return val;
++}
++
++static void vchiq_write(void *opaque, hwaddr offset, uint64_t value,
++                        unsigned size)
++{
++    BCM2835VchiqState *s = opaque;
++
++    if (offset == BELL2) {
++        qemu_bh_schedule(s->bh);
++    }
++}
++
++static const MemoryRegionOps vchiq_ops = {
++    .read = vchiq_read,
++    .write = vchiq_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void vchiq_init(Object *obj)
++{
++    BCM2835VchiqState *s = BCM2835_VCHIQ(obj);
++
++    memory_region_init_io(&s->iomem, obj, &vchiq_ops, s, "bcm2835-vchiq",
++                          0x3c);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++}
++
++static void vchiq_realize(DeviceState *dev, Error **errp)
++{
++    BCM2835VchiqState *s = BCM2835_VCHIQ(dev);
++    Object *obj = object_property_get_link(OBJECT(dev), "dma-mr",
++                                           &error_abort);
++
++    s->dma_mr = MEMORY_REGION(obj);
++    address_space_init(&s->dma_as, s->dma_mr, "bcm2835-vchiq-dma");
++    s->bh = qemu_bh_new(vchiq_poll, s);
++    bcm2835_mmal_start();
++}
++
++static void vchiq_reset(DeviceState *dev)
++{
++    BCM2835VchiqState *s = BCM2835_VCHIQ(dev);
++
++    s->base = 0;
++    s->bell0 = false;
++    close_all(s);
++}
++
++static char *vchiq_get_image(Object *obj, Error **errp)
++{
++    return g_strdup(BCM2835_VCHIQ(obj)->camera_image);
++}
++
++/* Settable while running, e.g. qom-set to show the camera a new QR code */
++static void vchiq_set_image(Object *obj, const char *value, Error **errp)
++{
++    BCM2835VchiqState *s = BCM2835_VCHIQ(obj);
++
++    if (bcm2835_mmal_load_image(value, errp)) {
++        g_free(s->camera_image);
++        s->camera_image = g_strdup(value);
++    }
++}
++
++static void vchiq_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = vchiq_realize;
++    device_class_set_legacy_reset(dc, vchiq_reset);
++    object_class_property_add_str(klass, "camera-image", vchiq_get_image,
++                                  vchiq_set_image);
++}
++
++static const TypeInfo vchiq_info = {
++    .name          = TYPE_BCM2835_VCHIQ,
++    .parent        = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(BCM2835VchiqState),
++    .instance_init = vchiq_init,
++    .class_init    = vchiq_class_init,
++};
++
++static void vchiq_register_types(void)
++{
++    type_register_static(&vchiq_info);
++}
++
++type_init(vchiq_register_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 23265f6..9c160bb 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -90,6 +90,8 @@ system_ss.add(when: 'CONFIG_RASPI', if_true: files(
+   'bcm2835_mbox.c',
+   'bcm2835_mphi.c',
+   'bcm2835_property.c',
++  'bcm2835_vchiq.c',
++  'bcm2835_mmal.c',
+   'bcm2835_rng.c',
+   'bcm2835_thermal.c',
+   'bcm2835_cprman.c',
+diff --git a/include/hw/arm/bcm2835_peripherals.h b/include/hw/arm/bcm2835_peripherals.h
+index 4f356f4..8aafbf9 100644
+--- a/include/hw/arm/bcm2835_peripherals.h
++++ b/include/hw/arm/bcm2835_peripherals.h
+@@ -32,6 +32,7 @@
+ #include "hw/timer/bcm2835_systmr.h"
+ #include "hw/usb/hcd-dwc2.h"
+ #include "hw/ssi/bcm2835_spi.h"
++#include "hw/misc/bcm2835_vchiq.h"
+ #include "hw/i2c/bcm2835_i2c.h"
+ #include "hw/core/split-irq.h"
+ #include "hw/nvram/bcm2835_otp.h"
+@@ -67,6 +68,7 @@ struct BCMSocPeripheralBaseState {
+     BCM2835ICState ic;
+     BCM2835PropertyState property;
+     BCM2835MboxState mboxes;
++    BCM2835VchiqState vchiq;
+     SDHCIState sdhci;
+     BCM2835SDHostState sdhost;
+     UnimplementedDeviceState i2s;
+diff --git a/include/hw/arm/raspi_seedsigner.h b/include/hw/arm/raspi_seedsigner.h
+new file mode 100644
+index 0000000..acffd1d
+--- /dev/null
++++ b/include/hw/arm/raspi_seedsigner.h
+@@ -0,0 +1,8 @@
++#ifndef HW_ARM_RASPI_SEEDSIGNER_H
++#define HW_ARM_RASPI_SEEDSIGNER_H
++
++#include "hw/arm/bcm2835_peripherals.h"
++
++void raspi_seedsigner_hat_init(BCM2835PeripheralState *ps);
++
++#endif
+diff --git a/include/hw/gpio/bcm2835_gpio.h b/include/hw/gpio/bcm2835_gpio.h
+index c1410cc..3a06423 100644
+--- a/include/hw/gpio/bcm2835_gpio.h
++++ b/include/hw/gpio/bcm2835_gpio.h
+@@ -30,6 +30,7 @@ struct BCM2835GpioState {
+ 
+     uint8_t fsel[54];
+     uint32_t lev0, lev1;
++    uint32_t in0, in1;
+     uint8_t sd_fsel;
+     qemu_irq out[54];
+ };
+diff --git a/include/hw/misc/bcm2835_property.h b/include/hw/misc/bcm2835_property.h
+index 53d2a92..39c7f0c 100644
+--- a/include/hw/misc/bcm2835_property.h
++++ b/include/hw/misc/bcm2835_property.h
+@@ -12,6 +12,7 @@
+ #include "net/net.h"
+ #include "hw/display/bcm2835_fb.h"
+ #include "hw/nvram/bcm2835_otp.h"
++#include "hw/misc/bcm2835_vchiq.h"
+ #include "qom/object.h"
+ 
+ #define TYPE_BCM2835_PROPERTY "bcm2835-property"
+@@ -28,6 +29,7 @@ struct BCM2835PropertyState {
+     qemu_irq mbox_irq;
+     BCM2835FBState *fbdev;
+     BCM2835OTPState *otp;
++    BCM2835VchiqState *vchiq;
+ 
+     MACAddr macaddr;
+     uint32_t board_rev;
+diff --git a/include/hw/misc/bcm2835_vchiq.h b/include/hw/misc/bcm2835_vchiq.h
+new file mode 100644
+index 0000000..26bcae8
+--- /dev/null
++++ b/include/hw/misc/bcm2835_vchiq.h
+@@ -0,0 +1,69 @@
++/*
++ * The VideoCore side of VCHIQ, the message queue the ARM shares with the GPU
++ * firmware.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef BCM2835_VCHIQ_H
++#define BCM2835_VCHIQ_H
++
++#include "hw/core/sysbus.h"
++#include "system/address-spaces.h"
++#include "qom/object.h"
++
++#define TYPE_BCM2835_VCHIQ "bcm2835-vchiq"
++OBJECT_DECLARE_SIMPLE_TYPE(BCM2835VchiqState, BCM2835_VCHIQ)
++
++#define VCHIQ_MAX_PORTS 16
++
++typedef struct BCM2835VchiqService BCM2835VchiqService;
++
++/* A service the firmware offers, found by the fourcc the ARM opens */
++typedef struct BCM2835VchiqServiceOps {
++    uint32_t fourcc;
++    void (*data)(BCM2835VchiqService *srv, const uint8_t *msg, uint32_t len);
++    /* Transfer to the ARM: fill len bytes for the bulk the ARM queued */
++    void (*bulk_rx)(BCM2835VchiqService *srv, uint32_t len,
++                    uint8_t *buf, uint32_t *actual);
++    void (*bulk_tx)(BCM2835VchiqService *srv, const uint8_t *buf,
++                    uint32_t len);
++    void (*close)(BCM2835VchiqService *srv);
++} BCM2835VchiqServiceOps;
++
++struct BCM2835VchiqService {
++    BCM2835VchiqState *s;
++    const BCM2835VchiqServiceOps *ops;
++    uint32_t localport, remoteport;
++    void *opaque;
++};
++
++struct BCM2835VchiqState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    MemoryRegion *dma_mr;
++    AddressSpace dma_as;
++    qemu_irq irq;
++    QEMUBH *bh;
++
++    bool bell0;
++    uint32_t base;          /* bus address of slot zero, 0 until VCHIQ_INIT */
++    uint32_t master, slave; /* offsets of the two shared states */
++    uint32_t rx_pos;
++    uint32_t frag_base;
++
++    BCM2835VchiqService ports[VCHIQ_MAX_PORTS];
++    char *camera_image;
++};
++
++void bcm2835_vchiq_init_channel(BCM2835VchiqState *s, uint32_t base);
++void bcm2835_vchiq_send_data(BCM2835VchiqService *srv,
++                             const void *data, uint32_t len);
++void bcm2835_vchiq_register_service(const BCM2835VchiqServiceOps *ops);
++
++/* The camera behind MMAL: frames are cut from this binary PPM */
++bool bcm2835_mmal_load_image(const char *path, Error **errp);
++void bcm2835_mmal_start(void);
++
++#endif

@@ -1,0 +1,29 @@
+#!/bin/sh
+# Build the patched QEMU, fetch the pi0 release image and run tools/e2e_sign.py on it.
+# Needs: a C toolchain, ninja, glib, pixman, libpng, fdtput, mtools, zbarimg, curl, git, uv.
+set -eu
+here=$(cd "$(dirname "$0")/.." && pwd)
+version=0.8.7
+sha256=67f005c7ace26500a78be3f4d97eaf02d76d018550ec54df011741dde1933ce9
+out=$here/out/ci
+mkdir -p "$out"
+cd "$here"
+if [ ! -x build/qemu-system-arm ]; then
+  [ -d qemu ] || git clone -q --depth 1 --branch v11.1.4 https://gitlab.com/qemu-project/qemu.git qemu
+  git -C qemu apply "$here/patches/0001-raspi0-seedsigner-hat.patch"
+  mkdir -p build
+  (cd build && ../qemu/configure --target-list=arm-softmmu --disable-docs --without-default-features \
+    --enable-tcg --enable-pixman --enable-png && ninja qemu-system-arm)
+fi
+img=$out/seedsigner_os.$version.pi0.img
+[ -f "$img" ] || curl -sSfL -o "$img" \
+  "https://github.com/SeedSigner/seedsigner/releases/download/$version/seedsigner_os.$version.pi0.img"
+echo "$sha256  $img" | sha256sum -c -
+rm -rf "$out/boot" && mkdir "$out/boot"
+# The boot partition is a FAT at sector 2048
+mcopy -s -i "$img@@$((2048 * 512))" ::/ "$out/boot/"
+[ -d "$out/seedsigner" ] || git clone -q --depth 1 --branch "$version" \
+  https://github.com/SeedSigner/seedsigner.git "$out/seedsigner"
+cd tools
+uv run -q --with embit==0.8.0 --with segno --with urtypes==1.0.1 --with pillow \
+  e2e_sign.py "$out/boot" "$out/seedsigner" "$out/screens"
