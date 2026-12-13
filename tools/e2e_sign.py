@@ -14,7 +14,7 @@ from binascii import b2a_base64
 
 from embit import bip32, bip39
 from embit.psbt import PSBT
-from PIL import Image
+from PIL import Image, ImageChops
 from urtypes.crypto import PSBT as UR_PSBT
 
 import mkpsbt
@@ -56,10 +56,11 @@ class Emu:
         call(self.f, "qom-set", path="/machine/soc/peripherals/vchiq",
              property="camera-image", value=path)
 
-    def settle(self, prev, timeout=120):
-        """Wait for a screen other than prev with an orange button (the scan preview has none) and a
-        still button band: titles scroll and the PSBT overview animates its chart forever."""
+    def press(self, prev, timeout=120):
+        """Press Enter and wait for a screen other than prev with an orange button (the scan preview
+        has none) and a still button band: titles scroll and the PSBT overview animates forever."""
         band, since, end = None, time.time(), time.time() + timeout
+        self.key("ret")
         while time.time() < end:
             time.sleep(0.5)
             img = self.shot()
@@ -97,11 +98,13 @@ def main():
     qr2ppm.write(b2a_base64(unsigned.serialize(), newline=False).decode(), psbt_ppm)
     emu = Emu(boot, work)
     try:
-        home = Image.open(os.path.join(HERE, "home-title.png")).tobytes()
+        home = Image.open(os.path.join(HERE, "home-title.png")).convert("RGB")
         end = time.time() + 300
-        while emu.shot().crop((0, 0, 240, 48)).tobytes() != home:
+        # Releases anti-alias the title differently (~180 px); a black screen differs in ~760
+        while sum(ImageChops.difference(emu.shot().crop((0, 0, 240, 48)), home)
+                  .convert("L").histogram()[48:]) > 400:
             if time.time() > end:
-                sys.exit("home screen not reached")
+                sys.exit(f"home screen not reached, last frame in {emu.png}")
             time.sleep(1)
         screen = emu.shot().tobytes()
         emu.camera(seed_ppm)
@@ -109,8 +112,7 @@ def main():
             if name == "psbt":
                 emu.camera(psbt_ppm)
             for _ in range(presses):
-                emu.key("ret")
-                screen = emu.settle(screen)
+                screen = emu.press(screen)
             if out:
                 os.makedirs(out, exist_ok=True)
                 Image.open(emu.png).save(os.path.join(out, name + ".png"))

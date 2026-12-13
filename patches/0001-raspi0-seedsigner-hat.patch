@@ -11,7 +11,7 @@ index 6f5b2ad..f33ab56 100644
  
  config STM32F100_SOC
 diff --git a/hw/arm/bcm2835_peripherals.c b/hw/arm/bcm2835_peripherals.c
-index 558c180..a9450f0 100644
+index 558c180..5a3e4cb 100644
 --- a/hw/arm/bcm2835_peripherals.c
 +++ b/hw/arm/bcm2835_peripherals.c
 @@ -135,6 +135,13 @@ static void raspi_peripherals_base_init(Object *obj)
@@ -28,7 +28,19 @@ index 558c180..a9450f0 100644
      /* Extended Mass Media Controller */
      object_initialize_child(obj, "sdhci", &s->sdhci, TYPE_SYSBUS_SDHCI);
  
-@@ -351,6 +358,16 @@ void bcm_soc_peripherals_common_realize(DeviceState *dev, Error **errp)
+@@ -244,6 +251,11 @@ static void bcm2835_peripherals_realize(DeviceState *dev, Error **errp)
+     memory_region_add_subregion(
+         &s_base->peri_mr, GPIO_OFFSET,
+         sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->gpio), 0));
++    for (n = 0; n < 4; n++) {
++        sysbus_connect_irq(SYS_BUS_DEVICE(&s->gpio), n,
++            qdev_get_gpio_in_named(DEVICE(&s_base->ic), BCM2835_IC_GPU_IRQ,
++                                   INTERRUPT_GPIO0 + n));
++    }
+ 
+     object_property_add_alias(OBJECT(s), "sd-bus", OBJECT(&s->gpio), "sd-bus");
+ }
+@@ -351,6 +363,16 @@ void bcm_soc_peripherals_common_realize(DeviceState *dev, Error **errp)
          qdev_get_gpio_in_named(DEVICE(&s->ic), BCM2835_IC_ARM_IRQ,
                                 INTERRUPT_ARM_MAILBOX));
  
@@ -581,21 +593,58 @@ index 0000000..18b4bc4
 +
 +type_init(st7789_register_types)
 diff --git a/hw/gpio/bcm2835_gpio.c b/hw/gpio/bcm2835_gpio.c
-index d7c44ea..f130f99 100644
+index d7c44ea..6f499d2 100644
 --- a/hw/gpio/bcm2835_gpio.c
 +++ b/hw/gpio/bcm2835_gpio.c
-@@ -144,6 +144,30 @@ static void gpclr(BCM2835GpioState *s,
+@@ -144,6 +144,67 @@ static void gpclr(BCM2835GpioState *s,
      *lev &= ~val;
  }
  
++static uint32_t gplev(BCM2835GpioState *s, uint8_t start, uint8_t count,
++                      uint32_t lev, uint32_t in);
++
++/* Bank 0 pins 0-27, pins 28-45, pins 46-53, and any pin: gpio_int[0..3] */
++static void bcm2835_gpio_update_irq(BCM2835GpioState *s)
++{
++    uint32_t e0 = s->eds[0], e1 = s->eds[1];
++
++    qemu_set_irq(s->irq[0], !!(e0 & 0x0fffffff));
++    qemu_set_irq(s->irq[1], !!((e0 & 0xf0000000) | (e1 & 0x3fff)));
++    qemu_set_irq(s->irq[2], !!(e1 & 0x3fc000));
++    qemu_set_irq(s->irq[3], !!(e0 | e1));
++}
++
++/* High and low detect keep setting GPEDS for as long as the level holds */
++static void bcm2835_gpio_level_detect(BCM2835GpioState *s)
++{
++    uint32_t lev[2] = {
++        gplev(s, 0, 32, s->lev0, s->in0),
++        gplev(s, 32, 22, s->lev1, s->in1),
++    };
++    int i;
++
++    for (i = 0; i < 2; i++) {
++        s->eds[i] |= (lev[i] & s->hen[i]) | (~lev[i] & s->len[i]);
++    }
++    bcm2835_gpio_update_irq(s);
++}
++
 +/* Levels driven from outside, kept across reset like the wiring they model */
 +static void bcm2835_gpio_set_input(void *opaque, int line, int level)
 +{
 +    BCM2835GpioState *s = BCM2835_GPIO(opaque);
-+    uint32_t *in = line < 32 ? &s->in0 : &s->in1;
++    int bank = line / 32;
++    uint32_t *in = bank ? &s->in1 : &s->in0;
 +    uint32_t bit = 1u << (line % 32);
++    bool old = *in & bit;
 +
 +    *in = level ? (*in | bit) : (*in & ~bit);
++    if (!gpfsel_is_out(s, line) && old != !!level) {
++        uint32_t en = level ? s->ren[bank] | s->aren[bank]
++                            : s->fen[bank] | s->afen[bank];
++        s->eds[bank] |= en & bit;
++    }
++    bcm2835_gpio_level_detect(s);
 +}
 +
 +static uint32_t gplev(BCM2835GpioState *s, uint8_t start, uint8_t count,
@@ -615,7 +664,7 @@ index d7c44ea..f130f99 100644
  static uint64_t bcm2835_gpio_read(void *opaque, hwaddr offset,
          unsigned size)
  {
-@@ -166,9 +190,9 @@ static uint64_t bcm2835_gpio_read(void *opaque, hwaddr offset,
+@@ -166,23 +227,30 @@ static uint64_t bcm2835_gpio_read(void *opaque, hwaddr offset,
          /* Write Only */
          return 0;
      case GPLEV0:
@@ -626,12 +675,109 @@ index d7c44ea..f130f99 100644
 +        return gplev(s, 32, 22, s->lev1, s->in1);
      case GPEDS0:
      case GPEDS1:
++        return s->eds[(offset - GPEDS0) / 4];
      case GPREN0:
-@@ -305,6 +329,7 @@ static void bcm2835_gpio_init(Object *obj)
+     case GPREN1:
++        return s->ren[(offset - GPREN0) / 4];
+     case GPFEN0:
+     case GPFEN1:
++        return s->fen[(offset - GPFEN0) / 4];
+     case GPHEN0:
+     case GPHEN1:
++        return s->hen[(offset - GPHEN0) / 4];
+     case GPLEN0:
+     case GPLEN1:
++        return s->len[(offset - GPLEN0) / 4];
+     case GPAREN0:
+     case GPAREN1:
++        return s->aren[(offset - GPAREN0) / 4];
+     case GPAFEN0:
+     case GPAFEN1:
++        return s->afen[(offset - GPAFEN0) / 4];
+     case GPPUD:
+     case GPPUDCLK0:
+     case GPPUDCLK1:
+@@ -229,18 +297,35 @@ static void bcm2835_gpio_write(void *opaque, hwaddr offset,
+         break;
+     case GPEDS0:
+     case GPEDS1:
++        s->eds[(offset - GPEDS0) / 4] &= ~value;
++        bcm2835_gpio_level_detect(s);
++        break;
+     case GPREN0:
+     case GPREN1:
++        s->ren[(offset - GPREN0) / 4] = value;
++        break;
+     case GPFEN0:
+     case GPFEN1:
++        s->fen[(offset - GPFEN0) / 4] = value;
++        break;
+     case GPHEN0:
+     case GPHEN1:
++        s->hen[(offset - GPHEN0) / 4] = value;
++        bcm2835_gpio_level_detect(s);
++        break;
+     case GPLEN0:
+     case GPLEN1:
++        s->len[(offset - GPLEN0) / 4] = value;
++        bcm2835_gpio_level_detect(s);
++        break;
+     case GPAREN0:
+     case GPAREN1:
++        s->aren[(offset - GPAREN0) / 4] = value;
++        break;
+     case GPAFEN0:
+     case GPAFEN1:
++        s->afen[(offset - GPAFEN0) / 4] = value;
++        break;
+     case GPPUD:
+     case GPPUDCLK0:
+     case GPPUDCLK1:
+@@ -272,6 +357,14 @@ static void bcm2835_gpio_reset(DeviceState *dev)
+ 
+     s->lev0 = 0;
+     s->lev1 = 0;
++    memset(s->eds, 0, sizeof(s->eds));
++    memset(s->ren, 0, sizeof(s->ren));
++    memset(s->fen, 0, sizeof(s->fen));
++    memset(s->hen, 0, sizeof(s->hen));
++    memset(s->len, 0, sizeof(s->len));
++    memset(s->aren, 0, sizeof(s->aren));
++    memset(s->afen, 0, sizeof(s->afen));
++    bcm2835_gpio_update_irq(s);
+ }
+ 
+ static const MemoryRegionOps bcm2835_gpio_ops = {
+@@ -282,13 +375,20 @@ static const MemoryRegionOps bcm2835_gpio_ops = {
+ 
+ static const VMStateDescription vmstate_bcm2835_gpio = {
+     .name = "bcm2835_gpio",
+-    .version_id = 1,
++    .version_id = 2,
+     .minimum_version_id = 1,
+     .fields = (const VMStateField[]) {
+         VMSTATE_UINT8_ARRAY(fsel, BCM2835GpioState, 54),
+         VMSTATE_UINT32(lev0, BCM2835GpioState),
+         VMSTATE_UINT32(lev1, BCM2835GpioState),
+         VMSTATE_UINT8(sd_fsel, BCM2835GpioState),
++        VMSTATE_UINT32_ARRAY_V(eds, BCM2835GpioState, 2, 2),
++        VMSTATE_UINT32_ARRAY_V(ren, BCM2835GpioState, 2, 2),
++        VMSTATE_UINT32_ARRAY_V(fen, BCM2835GpioState, 2, 2),
++        VMSTATE_UINT32_ARRAY_V(hen, BCM2835GpioState, 2, 2),
++        VMSTATE_UINT32_ARRAY_V(len, BCM2835GpioState, 2, 2),
++        VMSTATE_UINT32_ARRAY_V(aren, BCM2835GpioState, 2, 2),
++        VMSTATE_UINT32_ARRAY_V(afen, BCM2835GpioState, 2, 2),
+         VMSTATE_END_OF_LIST()
+     }
+ };
+@@ -305,6 +405,10 @@ static void bcm2835_gpio_init(Object *obj)
              &bcm2835_gpio_ops, s, "bcm2835_gpio", 0x1000);
      sysbus_init_mmio(sbd, &s->iomem);
      qdev_init_gpio_out(dev, s->out, 54);
 +    qdev_init_gpio_in(dev, bcm2835_gpio_set_input, 54);
++    for (int i = 0; i < ARRAY_SIZE(s->irq); i++) {
++        sysbus_init_irq(sbd, &s->irq[i]);
++    }
  }
  
  static void bcm2835_gpio_realize(DeviceState *dev, Error **errp)
@@ -1952,14 +2098,17 @@ index 0000000..acffd1d
 +
 +#endif
 diff --git a/include/hw/gpio/bcm2835_gpio.h b/include/hw/gpio/bcm2835_gpio.h
-index c1410cc..3a06423 100644
+index c1410cc..d885338 100644
 --- a/include/hw/gpio/bcm2835_gpio.h
 +++ b/include/hw/gpio/bcm2835_gpio.h
-@@ -30,6 +30,7 @@ struct BCM2835GpioState {
+@@ -30,6 +30,10 @@ struct BCM2835GpioState {
  
      uint8_t fsel[54];
      uint32_t lev0, lev1;
 +    uint32_t in0, in1;
++    /* Event detect status and enables, per bank */
++    uint32_t eds[2], ren[2], fen[2], hen[2], len[2], aren[2], afen[2];
++    qemu_irq irq[4];
      uint8_t sd_fsel;
      qemu_irq out[54];
  };

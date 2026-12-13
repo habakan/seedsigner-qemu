@@ -3,6 +3,10 @@ on: [push, pull_request]
 jobs:
   sign:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [0.8.0, 0.8.5, 0.8.6, 0.8.7, 0.8.8]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -10,9 +14,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ninja-build pkg-config python3-venv \
             libglib2.0-dev libpixman-1-dev libpng-dev flex bison device-tree-compiler mtools zbar-tools
-      - run: ci/e2e.sh
+      - run: ci/e2e.sh ${{ matrix.version }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: screens
-          path: out/ci/screens
+          name: screens-${{ matrix.version }}
+          path: out/ci/${{ matrix.version }}/screens
