@@ -1,13 +1,13 @@
 # seedsigner-qemu
 
-Runs an unmodified SeedSigner OS release image (pi0) in QEMU, with its LCD, buttons and camera.
+Runs unmodified SeedSigner OS release images (pi0, 0.8.0 to 0.8.8) in QEMU, with their LCD, buttons and camera.
 
 ```sh
 git clone --depth 1 --branch v11.1.4 https://gitlab.com/qemu-project/qemu.git qemu
 git -C qemu apply ../patches/0001-raspi0-seedsigner-hat.patch
 mkdir build && cd build && ../qemu/configure --target-list=arm-softmmu --disable-docs \
   --without-default-features --enable-cocoa --enable-tcg --enable-pixman --enable-png && ninja qemu-system-arm
-cd .. && ./run.sh <boot partition of seedsigner_os.0.8.7.pi0.img>
+cd .. && ./run.sh <boot partition of seedsigner_os.0.8.8.pi0.img>
 ```
 
 Arrow keys and Enter are the joystick, 1 2 3 the side keys. Headless, with `-display none -qmp unix:qmp.sock,server,nowait`:
@@ -28,18 +28,19 @@ Scan on the home screen then reads it: that SeedQR is "abandon" x11 "about", fin
 
 ## Signing end to end
 
-`ci/e2e.sh` builds the patched QEMU, fetches the pi0 image of the 0.8.7 release (hash pinned) and runs
+`ci/e2e.sh [VERSION]` builds the patched QEMU, fetches the pi0 image of a release (hash pinned) and runs
 `tools/e2e_sign.py`: it scans that SeedQR, scans a base64 PSBT spending from m/84'/0'/0'/0/0 with change
 to m/84'/0'/0'/1/0, steps through the review and approves, then reads the animated UR off the LCD with
 zbarimg and SeedSigner's own UR decoder. The signature must equal embit's (both RFC 6979) byte for byte.
-It takes about 30 s after the build; the screens it passed are left in `out/ci/screens`.
+It takes about 30 s after the build; the screens it passed are left in `out/ci/VERSION/screens`.
+CI runs it for 0.8.0, 0.8.5, 0.8.6, 0.8.7 and 0.8.8.
 
 ## The QEMU patch
 
 | | |
 |---|---|
 | `hw/display/st7789.c` | ST7789 on SSI: CASET/RASET/RAMWR, MADCTL, INVON, RGB565, DC and reset lines |
-| `hw/gpio/bcm2835_gpio.c` | input lines, so something outside can drive GPLEV |
+| `hw/gpio/bcm2835_gpio.c` | input lines, so something outside can drive GPLEV; edge and level detect (GPEDS, GPREN, ...) with the four GPIO interrupts. 0.8.0 waits for a rising-edge callback before it takes the next press |
 | `hw/arm/raspi_seedsigner.c` | `-M raspi0,seedsigner-hat=on`: the LCD on SPI0 (CE0 GPIO8, DC 25, RST 27), eight buttons pulled up |
 | `hw/misc/bcm2835_vchiq.c` | the GPU side of VCHIQ: slot zero from the `VCHIQ_INIT` firmware tag, doorbells, OPEN/CLOSE, bulk transfers through pagelists and fragments |
 | `hw/misc/bcm2835_mmal.c` | the MMAL service: components, ports, parameters and buffers, enough for picamera. Raw output ports get frames cut from the image; the `SMEM` service is answered so userland MMAL starts |
